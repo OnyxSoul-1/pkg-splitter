@@ -15,8 +15,6 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <sys/time.h>
-#include <sys/select.h>
 #include <sys/types.h>
 #include <errno.h>
 #include <orbis/libkernel.h>
@@ -208,6 +206,8 @@ static long long prog_cur = 0, prog_total = 0;
 static int transfer_on = 0;                 /* web server started from the menu */
 static int transfer_sock = -1;
 static char transfer_ip[32] = "unknown";    /* detected if libSceNetCtl is present */
+static volatile long long transfer_cur = 0, transfer_total = 0;
+static volatile int transfer_upload_active = 0, transfer_need_refresh = 0, status_version = 0;
 
 /* Folder browser state */
 static int browsing = 0;                         /* 1 when browser is open */
@@ -267,6 +267,7 @@ static void set_status(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(status, sizeof(status), fmt, ap);
     va_end(ap);
+    status_version++;
     log_line(status);
 }
 
@@ -1044,8 +1045,9 @@ static void handle_upload_bytes(int cs, const char *target, const unsigned char 
         return;
     }
 
-    prog_cur = 0;
-    prog_total = chunked ? 0 : (long long)content_length;
+    transfer_cur = 0;
+    transfer_total = chunked ? 0 : (long long)content_length;
+    transfer_upload_active = 1;
     int ok = 1;
 
     if (chunked) {
@@ -1067,8 +1069,7 @@ static void handle_upload_bytes(int cs, const char *target, const unsigned char 
                 if (read_exact(&r, (unsigned char *)io_buf, want) != 0) { ok = 0; break; }
                 if (upload_write_all(out, (unsigned char *)io_buf, want) != 0) { ok = 0; break; }
                 left -= want;
-                prog_cur += (long long)want;
-                if ((prog_cur & ((16LL << 20) - 1)) == 0) ui_redraw();
+                transfer_cur += (long long)want;
             }
             if (!ok) break;
             unsigned char crlf[2];
@@ -1081,14 +1082,16 @@ static void handle_upload_bytes(int cs, const char *target, const unsigned char 
             if (read_exact(&r, (unsigned char *)io_buf, want) != 0) { ok = 0; break; }
             if (upload_write_all(out, (unsigned char *)io_buf, want) != 0) { ok = 0; break; }
             left -= want;
-            prog_cur += (long long)want;
-            if ((prog_cur & ((16LL << 20) - 1)) == 0) ui_redraw();
+            transfer_cur += (long long)want;
         }
     } else {
         ok = 0;
     }
 
     if (fclose(out) != 0) ok = 0;
+    transfer_upload_active = 0;
+    transfer_need_refresh = 1;
+    prog_cur = 0;
     prog_total = 0;
 
     if (!ok) {
@@ -1107,15 +1110,38 @@ static void handle_upload_bytes(int cs, const char *target, const unsigned char 
 
     if (is_part(filename)) set_status("Received part %s from PC.", filename);
     else set_status("Received FULL_GAME.pkg from PC. Install it with Package Installer.");
-    refresh_state();
     http_simple(cs, "200 OK", "text/plain", is_part(filename) ? filename : "FULL_GAME.pkg");
 }
 
 
+static void *transfer_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        int s = transfer_sock;
+        if (!transfer_on || s < 0) {
+            sceKernelUsleep(50000);
+            continue;
+        }
+        struct sockaddr_in client;
+        socklen_t client_len = sizeof(client);
+        int c = accept(s, (struct sockaddr *)&client, &client_len);
+        if (c < 0) {
+            sceKernelUsleep(10000);
+            continue;
+        }
+        handle_client(c);
+        close(c);
+    }
+}
+
 static void transfer_stop(void) {
-    if (transfer_sock >= 0) close(transfer_sock);
-    transfer_sock = -1;
     transfer_on = 0;
+    int s = transfer_sock;
+    transfer_sock = -1;
+    if (s >= 0) {
+        shutdown(s, SHUT_RDWR);
+        close(s);
+    }
 }
 
 static void transfer_start(void) {
@@ -1125,6 +1151,10 @@ static void transfer_start(void) {
         return;
     }
     transfer_detect_ip();
+    transfer_cur = 0;
+    transfer_total = 0;
+    transfer_upload_active = 0;
+    transfer_need_refresh = 0;
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) { set_status("Web transfer: socket failed."); return; }
     int one = 1;
@@ -1147,21 +1177,6 @@ static void transfer_start(void) {
         set_status("Web transfer ON. Open http://<this-PS4-IP>:%d on your PC.", TRANSFER_PORT);
     else
         set_status("Web transfer ON: http://%s:%d", transfer_ip, TRANSFER_PORT);
-}
-
-static void transfer_poll(void) {
-    if (!transfer_on) return;
-    fd_set rd;
-    FD_ZERO(&rd);
-    FD_SET(transfer_sock, &rd);
-    struct timeval tv;
-    tv.tv_sec = 0;
-    tv.tv_usec = 0;
-    if (select(transfer_sock + 1, &rd, NULL, NULL, &tv) <= 0) return;
-    int client = accept(transfer_sock, NULL, NULL);
-    if (client < 0) return;
-    handle_client(client);
-    close(client);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1330,6 +1345,11 @@ int main(void) {
 
     load_manual_usb();
     refresh_state();
+    {
+        OrbisPthread transfer_thread;
+        if (scePthreadCreate(&transfer_thread, NULL, transfer_worker, NULL, "pkg-transfer") != 0)
+            log_line("transfer thread: create failed");
+    }
     ui_redraw();
     if (hide_splash) hide_splash();
 
@@ -1337,7 +1357,20 @@ int main(void) {
     int running = 1;
     for (int tick = 0; running; tick++) {
         int dirty = 0;
-        transfer_poll();
+        {
+            static long long last_cur = -1, last_total = -1;
+            static int last_ver = -1;
+            long long cur = transfer_cur, total = transfer_total;
+            int ver = status_version;
+            if (transfer_upload_active) { prog_cur = cur; prog_total = total; }
+            if (transfer_need_refresh && !transfer_upload_active) {
+                transfer_need_refresh = 0;
+                refresh_state();
+                dirty = 1;
+            }
+            if (cur != last_cur || total != last_total || ver != last_ver) dirty = 1;
+            last_cur = cur; last_total = total; last_ver = ver;
+        }
         OrbisPadData data;
         memset(&data, 0, sizeof(data));
         if (pad >= 0 && scePadReadState(pad, &data) == 0) {
@@ -1398,7 +1431,7 @@ int main(void) {
                 if (pressed & BTN_CIRCLE) running = 0;
             }
         }
-        if (tick % 40 == 0 && !browsing) {
+        if (tick % 40 == 0 && !browsing && !transfer_upload_active) {
             int ou = usb_count, ov = vault_count;
             char od[512];
             snprintf(od, sizeof(od), "%s", usb_dir);
@@ -1409,7 +1442,6 @@ int main(void) {
         sceKernelUsleep(50000);
     }
     transfer_stop();
-    if (netctl_get_info) { /* NetCtl may be absent; nothing else to stop */ }
     log_line("=== PKG Vault exit ===");
     return 0;
 }
