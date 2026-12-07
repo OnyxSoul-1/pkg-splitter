@@ -48,12 +48,22 @@ jobs:
           TC="$OO_PS4_TOOLCHAIN"
           [ -f "$SRC" ] || { echo "$SRC not found in repo root"; ls; exit 1; }
 
+          set +e
           clang-18 --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c \
-            $EXTRA_CFLAGS -isysroot "$TC" -isystem "$TC/include" "$SRC" -o "$NAME.o" || {
-              echo "--- compile failed. Headers present:"
-              ls "$TC/include/orbis" | grep -i -E "pad|userservice|appinst|videoout" || true
-              exit 1
-            }
+            $EXTRA_CFLAGS -isysroot "$TC" -isystem "$TC/include" "$SRC" -o "$NAME.o" 2> compile.log
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then
+            echo "--- compile failed. Headers present:"
+            ls "$TC/include/orbis" | grep -i -E "pad|userservice|appinst|videoout" || true
+            echo "--- compile diagnostics (annotated)"
+            { grep -E 'error:|fatal error:' compile.log | head -n 30; } || head -n 30 compile.log
+            grep -E 'error:|fatal error:' compile.log | head -n 30 | while IFS= read -r line; do
+              esc=$(printf '%s' "$line" | sed 's/%/%25/g')
+              echo "::error title=compile::$esc"
+            done
+            exit "$code"
+          fi
 
           LIBS="-lc -lkernel"
           # Fixed: added SceFios2 — needed for opendir/readdir/stat on /mnt/usb*
