@@ -15,7 +15,9 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <sys/time.h>
 #include <sys/select.h>
+#include <sys/types.h>
 #include <errno.h>
 #include <orbis/libkernel.h>
 #include <orbis/Pad.h>
@@ -841,7 +843,7 @@ static int query_param(const char *target, const char *key, char *out, size_t ou
 static int send_all(int cs, const char *data, size_t len) {
     size_t off = 0;
     while (off < len) {
-        ssize_t n = send(cs, data + off, len - off, 0);
+        ssize_t n = write(cs, data + off, len - off);
         if (n <= 0) return -1;
         off += (size_t)n;
     }
@@ -916,7 +918,7 @@ static int read_exact(reader_t *r, unsigned char *dst, size_t n) {
             memcpy(dst + off, r->buf + r->pos, take);
             r->pos += take; off += take; continue;
         }
-        ssize_t got = recv(r->cs, dst + off, n - off, 0);
+        ssize_t got = read(r->cs, dst + off, n - off);
         if (got <= 0) return -1;
         off += (size_t)got;
     }
@@ -949,7 +951,7 @@ static void handle_client(int cs) {
     size_t req_len = 0;
     int he = -1;
     while (req_len < REQ_MAX) {
-        ssize_t n = recv(cs, req + req_len, REQ_MAX - req_len, 0);
+        ssize_t n = read(cs, req + req_len, REQ_MAX - req_len);
         if (n <= 0) break;
         req_len += (size_t)n;
         he = find_header_end(req, req_len);
