@@ -110,7 +110,7 @@ Open **PKG Vault**. You get a menu screen. Use the **PS4 controller**:
 | **Join parts into FULL_GAME.pkg** | Joins all saved parts (in number order) into one file. |
 | **Delete FULL_GAME.pkg** | Deletes the joined file to free space. |
 | **Browse for USB folder (MANUAL)** | Lets you point the app at a USB folder by hand. |
-| **Web transfer (start/stop)** | Starts a small upload server inside PKG Vault, so files can be copied over your network instead of USB. The screen shows the address to open on the PC. |
+| **Web transfer (start/stop)** | Starts a small upload server inside PKG Vault, so files can be copied over your network instead of USB. You open `http://<PS4-IP>:8080` on the PC. |
 | **Exit** | Closes the app. |
 
 The right side of the screen shows:
@@ -118,15 +118,15 @@ The right side of the screen shows:
 - how many parts are **saved on the PS4** (and their names and sizes),
 - whether the **USB** is found and how many parts are waiting,
 - whether **FULL_GAME.pkg** exists,
-- whether **Web transfer** is running, and the address to open on the PC.
+- whether **Web transfer** is running and which port to use.
 
 ### Move files over the network instead of USB
 
 This is the fast and easy path. A USB stick is only limited by plug time; the network path is usually much faster and never has the "USB: not found" problem. FTP would not be faster either, because HTTP and FTP go through the same network and the same PS4 disk.
 
 1. Open **PKG Vault** and choose **Web transfer (start/stop)**, then press **X**.
-2. The screen shows **WEB TRANSFER ON** and an address like `http://192.168.1.50:8080`.
-3. On your PC, open that address. You will see a page with a file picker.
+2. The screen shows **WEB TRANSFER ON** and port **8080**.
+3. Find the PS4's own IP: on the PS4, go to **Settings > Network > View Connection Status**. If the PS4 shows `192.168.1.50`, open `http://192.168.1.50:8080` on your PC. You will see a page with a file picker.
 4. Pick either:
    - the whole game PKG (any size; it is saved to `/data/pkg_vault/FULL_GAME.pkg` and you can skip the Join step), or
    - the split parts (`game.pkg.0`, `game.pkg.1`, ...), which are saved one at a time. Upload them all, then go back to the PS4 and choose **Join parts into FULL_GAME.pkg**.
@@ -135,7 +135,7 @@ This is the fast and easy path. A USB stick is only limited by plug time; the ne
 
 Both split parts and full PKGs of any size are supported. A full PKG needs the PS4 to have space for it once, but it does **not** need the join step and it does not need a second copy; split parts still use the join step and need about **2× the game size** free while joining.
 
-Make sure the PC and the PS4 are on the same network. Use a wired Ethernet connection if you want the best speed. Wi-Fi works, but 2.4 GHz Wi-Fi is slow; 5 GHz or wired is better. If you see a black progress bar for a long time, check the drive/network instead of force-closing the app.
+Make sure the PC and the PS4 are on the same network. Use a wired Ethernet connection if you want the best speed. Wi-Fi works, but 2.4 GHz Wi-Fi is slow; 5 GHz or wired is better. The app does not print the IP address by itself, so check PS4 Settings > Network > View Connection Status and type it into the browser. If you see a black progress bar for a long time, check the drive/network instead of force-closing the app.
 
 ### Step by step
 

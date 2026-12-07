@@ -81,12 +81,6 @@ extern int dm_map(void **addr, size_t len, int prot, int flags, long long phys, 
     __asm__("sceKernelMapDirectMemory");
 extern int hide_splash(void)
     __asm__("sceSystemServiceHideSplashScreen") __attribute__((weak));
-extern int net_init(void)
-    __asm__("sceNetInit") __attribute__((weak));
-extern int netctl_init(void)
-    __asm__("sceNetCtlInit") __attribute__((weak));
-extern int netctl_get_info(int id, void *info)
-    __asm__("sceNetCtlGetInfo") __attribute__((weak));
 
 /* ---- 8x16 bitmap font, ASCII 32..126 (generated from DejaVu Sans Mono Bold) ---- */
 static const unsigned char font8x16[95][16] = {
@@ -205,7 +199,6 @@ static int sel = 0;
 static long long prog_cur = 0, prog_total = 0;
 static int transfer_on = 0;                 /* web server started from the menu */
 static int transfer_sock = -1;
-static char transfer_ip[32] = "unknown";    /* detected if libSceNetCtl is present */
 static volatile long long transfer_cur = 0, transfer_total = 0;
 static volatile int transfer_upload_active = 0, transfer_need_refresh = 0, status_version = 0;
 
@@ -657,10 +650,7 @@ static void draw_ui(void) {
 
     if (transfer_on) {
         fill_rect(0, 812, W, 56, 0xFF123B2A);
-        if (strcmp(transfer_ip, "unknown") == 0)
-            snprintf(line, sizeof(line), "WEB TRANSFER ON  ·  open http://<PS4-IP>:%d on your PC", TRANSFER_PORT);
-        else
-            snprintf(line, sizeof(line), "WEB TRANSFER ON  ·  open http://%s:%d on your PC", transfer_ip, TRANSFER_PORT);
+        snprintf(line, sizeof(line), "WEB TRANSFER ON - open http://<PS4-IP>:%d on your PC", TRANSFER_PORT);
         draw_text(90, 828, 3, 0xFF4CC38A, line);
     }
 
@@ -762,20 +752,6 @@ static const char UPLOAD_PAGE[] =
 "xhr.onload=function(){if(xhr.status>=200&&xhr.status<300){bar.value=100;note.innerHTML='<span class=ok>Saved: '+xhr.responseText.replace(/[<>&]/g,'')+'</span>';resolve()}else{note.innerHTML='<span class=bad>Failed: HTTP '+xhr.status+'</span>';reject(new Error(xhr.responseText))}};"
 "xhr.onerror=function(){note.innerHTML='<span class=bad>Connection failed</span>';reject(new Error('connection failed'))};xhr.send(f)})}"
 "document.getElementById('upload').onclick=async function(){const fs=[...input.files];if(!fs.length){alert('Choose at least one PKG file');return}for(const f of fs){try{await upload(f)}catch(e){}}};</script></body></html>";
-
-/* Weak NetCtl hooks so the app still loads if the firmware lacks the module. */
-#define NETCTL_INFO_IP_ADDRESS 14
-
-static void transfer_detect_ip(void) {
-    if (net_init) net_init();
-    if (netctl_init) netctl_init();
-    snprintf(transfer_ip, sizeof(transfer_ip), "unknown");
-    if (!netctl_get_info) return;
-    char info[512];
-    memset(info, 0, sizeof(info));
-    if (netctl_get_info(NETCTL_INFO_IP_ADDRESS, info) == 0 && info[0])
-        snprintf(transfer_ip, sizeof(transfer_ip), "%s", info);
-}
 
 static int is_valid_upload_name(const char *name) {
     size_t n = strlen(name);
@@ -1150,7 +1126,6 @@ static void transfer_start(void) {
         set_status("Web transfer stopped.");
         return;
     }
-    transfer_detect_ip();
     transfer_cur = 0;
     transfer_total = 0;
     transfer_upload_active = 0;
@@ -1173,10 +1148,7 @@ static void transfer_start(void) {
     }
     transfer_sock = s;
     transfer_on = 1;
-    if (strcmp(transfer_ip, "unknown") == 0)
-        set_status("Web transfer ON. Open http://<this-PS4-IP>:%d on your PC.", TRANSFER_PORT);
-    else
-        set_status("Web transfer ON: http://%s:%d", transfer_ip, TRANSFER_PORT);
+    set_status("Web transfer ON. Open http://<PS4-IP>:%d on your PC. Find the PS4 IP in Settings > Network.", TRANSFER_PORT);
 }
 
 /* ------------------------------------------------------------------ */
