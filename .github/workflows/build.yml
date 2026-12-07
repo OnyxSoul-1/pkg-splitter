@@ -127,9 +127,11 @@ jobs:
       - name: Provide libssl1.1 for PkgTool.Core
         run: |
           set -euo pipefail
-          POOL=http://archive.ubuntu.com/ubuntu/pool/main/o/openssl
-          DEB=$(curl -fsSL "$POOL/" | grep -oE 'libssl1\.1_[0-9A-Za-z.+~-]+_amd64\.deb' | sort -uV | tail -n1)
-          curl -fsSL -o "$RUNNER_TEMP/libssl.deb" "$POOL/$DEB"
+          # Use Launchpad's permanent file URL. The Ubuntu archive pool removes older .debs,
+          # which broke the old POOL listing approach.
+          SSL_URL=https://launchpadlibrarian.net/774729480/libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
+          curl -fsSL -o "$RUNNER_TEMP/libssl.deb" "$SSL_URL"
+          dpkg-deb -f "$RUNNER_TEMP/libssl.deb" Package Version Architecture
           mkdir -p "$RUNNER_TEMP/libssl11"
           dpkg-deb -x "$RUNNER_TEMP/libssl.deb" "$RUNNER_TEMP/libssl11"
           echo "SSL11_DIR=$RUNNER_TEMP/libssl11/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
