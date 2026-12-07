@@ -89,10 +89,12 @@ jobs:
           fi
           echo "Linking with: $LIBS"
 
+          set +e
           /usr/lib/llvm-18/bin/ld.lld "$NAME.o" -o "$NAME.elf" \
             -m elf_x86_64 -pie --script "$TC/link.x" --eh-frame-hdr \
             -L"$TC/lib" $LIBS "$TC/lib/crt1.o" > link.log 2>&1
           lcode=$?
+          set -e
           if [ "$lcode" -ne 0 ]; then
             echo "ld.lld exited with $lcode"
             echo "--- link diagnostics (first 80 lines)"
@@ -104,9 +106,11 @@ jobs:
             done
             exit "$lcode"
           fi
+          set +e
           "$TC/bin/linux/create-fself" -in="$NAME.elf" -out="$NAME.oelf" \
             --eboot eboot.bin --paid 0x3800000000000011 > createfs.log 2>&1
           fcode=$?
+          set -e
           if [ "$fcode" -ne 0 ]; then
             echo "create-fself exited with $fcode"
             echo "--- create-fself diagnostics (first 80 lines)"
