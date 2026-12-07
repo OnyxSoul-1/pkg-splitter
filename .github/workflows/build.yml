@@ -50,17 +50,20 @@ jobs:
 
           set +e
           clang-18 --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c \
-            $EXTRA_CFLAGS -isysroot "$TC" -isystem "$TC/include" "$SRC" -o "$NAME.o" 2> compile.log
+            $EXTRA_CFLAGS -isysroot "$TC" -isystem "$TC/include" "$SRC" -o "$NAME.o" > compile.log 2>&1
           code=$?
           set -e
           if [ "$code" -ne 0 ]; then
-            echo "--- compile failed. Headers present:"
-            ls "$TC/include/orbis" | grep -i -E "pad|userservice|appinst|videoout" || true
-            echo "--- compile diagnostics (annotated)"
-            { grep -E 'error:|fatal error:' compile.log | head -n 30; } || head -n 30 compile.log
-            grep -E 'error:|fatal error:' compile.log | head -n 30 | while IFS= read -r line; do
+            echo "compiler exited with $code"
+            echo "--- compile diagnostics (first 80 lines)"
+            head -n 80 compile.log || true
+            echo "--- compiler binary"
+            which clang-18 || true
+            clang-18 --version | head -n 2 || true
+            echo "--- annotated diagnostics"
+            head -n 80 compile.log | while IFS= read -r line; do
               esc=$(printf '%s' "$line" | sed 's/%/%25/g')
-              echo "::error title=compile::$esc"
+              [ -n "$esc" ] && echo "::error title=compile::$esc"
             done
             exit "$code"
           fi
