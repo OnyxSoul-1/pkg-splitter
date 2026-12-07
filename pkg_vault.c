@@ -12,6 +12,11 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/select.h>
+#include <errno.h>
 #include <orbis/libkernel.h>
 #include <orbis/Pad.h>
 #include <orbis/UserService.h>
@@ -27,6 +32,7 @@
 #define FINAL_PKG "/data/pkg_vault/FULL_GAME.pkg"
 #define LOG_PATH  "/data/pkg_vault_log.txt"
 #define MANUAL_USB_PATH "/data/pkg_vault/manual_usb.txt"  /* saved manual USB path */
+#define TRANSFER_PORT 8080                                      /* web upload port */
 #define MAX_PARTS 100
 #define MAX_BROWSE 256   /* max entries shown in folder browser */
 
@@ -75,6 +81,12 @@ extern int dm_map(void **addr, size_t len, int prot, int flags, long long phys, 
     __asm__("sceKernelMapDirectMemory");
 extern int hide_splash(void)
     __asm__("sceSystemServiceHideSplashScreen") __attribute__((weak));
+extern int net_init(void)
+    __asm__("sceNetInit") __attribute__((weak));
+extern int netctl_init(void)
+    __asm__("sceNetCtlInit") __attribute__((weak));
+extern int netctl_get_info(int id, void *info)
+    __asm__("sceNetCtlGetInfo") __attribute__((weak));
 
 /* ---- 8x16 bitmap font, ASCII 32..126 (generated from DejaVu Sans Mono Bold) ---- */
 static const unsigned char font8x16[95][16] = {
@@ -186,11 +198,14 @@ static int vault_count = 0;
 static char usb_dir[512] = "";          /* bumped to 512 — can hold deep paths */
 static int usb_count = 0;
 static char status[160] = "Ready. Plug in the USB with a part and choose Copy.";
-static const char *menu[8];
-static int menu_action[8];
+static const char *menu[9];
+static int menu_action[9];
 static int menu_n = 0;
 static int sel = 0;
 static long long prog_cur = 0, prog_total = 0;
+static int transfer_on = 0;                 /* web server started from the menu */
+static int transfer_sock = -1;
+static char transfer_ip[32] = "unknown";    /* detected if libSceNetCtl is present */
 
 /* Folder browser state */
 static int browsing = 0;                         /* 1 when browser is open */
@@ -202,7 +217,7 @@ static int  browse_sel = 0;                      /* selected index in browser */
 static char manual_usb_dir[512] = "";            /* user-picked USB path */
 static int  manual_usb_count = 0;                /* parts count in manual path */
 
-enum { A_COPY, A_JOIN, A_DELETE, A_INSTALL, A_BROWSE, A_EXIT };
+enum { A_COPY, A_JOIN, A_DELETE, A_INSTALL, A_BROWSE, A_TRANSFER, A_EXIT };
 
 static unsigned int *fb[2];
 static int vo = -1;
@@ -637,6 +652,15 @@ static void draw_ui(void) {
         snprintf(line, sizeof(line), "FULL_GAME.pkg: not created yet");
     draw_text(ix, 760, 3, 0xFFFFFFFF, line);
 
+    if (transfer_on) {
+        fill_rect(0, 812, W, 56, 0xFF123B2A);
+        if (strcmp(transfer_ip, "unknown") == 0)
+            snprintf(line, sizeof(line), "WEB TRANSFER ON  ·  open http://<PS4-IP>:%d on your PC", TRANSFER_PORT);
+        else
+            snprintf(line, sizeof(line), "WEB TRANSFER ON  ·  open http://%s:%d on your PC", transfer_ip, TRANSFER_PORT);
+        draw_text(90, 828, 3, 0xFF4CC38A, line);
+    }
+
     fill_rect(0, 870, W, 210, 0xFF141E40);
     snprintf(line, sizeof(line), "%.70s", status);
     draw_text(90, 892, 3, 0xFFFFE070, line);
@@ -708,6 +732,434 @@ static void draw_browser(void) {
         snprintf(line, sizeof(line), "Current USB: %s", manual_usb_dir);
         draw_text(900, 1024, 2, 0xFF7F9BD6, line);
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* web / network transfer                                               */
+/* ------------------------------------------------------------------ */
+/* Optional HTTP upload server. It is built into the app so the PC does
+   not need any extra software. FTP would not be faster: both crawl at the
+   same network/disk speed. We picked raw HTTP because a browser can upload
+   a file of any size with progress, and split parts and full PKGs both work.
+*/
+static const char UPLOAD_PAGE[] =
+"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+"<title>PKG Vault Upload</title><style>body{background:#0e1530;color:#fff;font-family:system-ui,Segoe UI,Arial,sans-serif;max-width:920px;margin:36px auto;padding:0 18px}"
+"h1{color:#ffe070;margin-bottom:6px}.card{background:#141e40;border:1px solid #2f55c0;border-radius:14px;padding:18px;margin:16px 0}"
+"input,button{font-size:18px;margin:10px 8px 10px 0;padding:12px 14px;border-radius:10px;border:1px solid #5b8cff;background:#0e1530;color:#fff}"
+"button{background:#2f55c0;border-color:#5b8cff;cursor:pointer;font-weight:700}button:hover{background:#3b68d6}"
+"progress{width:100%;height:26px}.ok{color:#4cc38a}.bad{color:#ff6b6b}.small{color:#a8c8ff;font-size:14px}</style></head><body>"
+"<h1>PKG Vault Transfer</h1><p>Choose the whole <b>FULL_GAME.pkg</b> or the split parts (<code>name.pkg.0</code>, <code>name.pkg.1</code>...). Files of any size go straight to the PS4.</p>"
+"<div class=card><input id=file type=file multiple accept='.pkg'><button id=upload>Upload to PS4</button><div class=small>Keep this page open while the transfer is running. Do not close PKG Vault on the PS4.</div></div>"
+"<div id=out></div><script>const input=document.getElementById('file'),out=document.getElementById('out');"
+"function fmt(n){const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return (i?n.toFixed(2):n)+' '+u[i]}"
+"function upload(f){return new Promise(function(resolve,reject){const id='r'+Math.random().toString(36).slice(2);out.insertAdjacentHTML('beforeend','<div class=card id='+id+'><div><b>'+f.name.replace(/[<>&]/g,'')+'</b> ('+fmt(f.size)+')</div><progress value=0 max=100></progress><div class=small>0%</div></div>');"
+"const row=document.getElementById(id),bar=row.querySelector('progress'),note=row.querySelector('.small'),xhr=new XMLHttpRequest();"
+"xhr.open('PUT','/upload?filename='+encodeURIComponent(f.name));xhr.upload.onprogress=function(e){if(e.lengthComputable){const p=Math.floor(e.loaded/e.total*100);bar.value=p;note.textContent=p+'%  '+fmt(e.loaded)+' / '+fmt(e.total)}};"
+"xhr.onload=function(){if(xhr.status>=200&&xhr.status<300){bar.value=100;note.innerHTML='<span class=ok>Saved: '+xhr.responseText.replace(/[<>&]/g,'')+'</span>';resolve()}else{note.innerHTML='<span class=bad>Failed: HTTP '+xhr.status+'</span>';reject(new Error(xhr.responseText))}};"
+"xhr.onerror=function(){note.innerHTML='<span class=bad>Connection failed</span>';reject(new Error('connection failed'))};xhr.send(f)})}"
+"document.getElementById('upload').onclick=async function(){const fs=[...input.files];if(!fs.length){alert('Choose at least one PKG file');return}for(const f of fs){try{await upload(f)}catch(e){}}};</script></body></html>";
+
+/* Weak NetCtl hooks so the app still loads if the firmware lacks the module. */
+#define NETCTL_INFO_IP_ADDRESS 14
+
+static void transfer_detect_ip(void) {
+    if (net_init) net_init();
+    if (netctl_init) netctl_init();
+    snprintf(transfer_ip, sizeof(transfer_ip), "unknown");
+    if (!netctl_get_info) return;
+    char info[512];
+    memset(info, 0, sizeof(info));
+    if (netctl_get_info(NETCTL_INFO_IP_ADDRESS, info) == 0 && info[0])
+        snprintf(transfer_ip, sizeof(transfer_ip), "%s", info);
+}
+
+static int is_valid_upload_name(const char *name) {
+    size_t n = strlen(name);
+    if (is_part(name)) return 1;
+    if (n < 4) return 0;
+    const char *ext = name + n - 4;
+    return (ext[0] == '.' && (ext[1] == 'p' || ext[1] == 'P') && (ext[2] == 'k' || ext[2] == 'K') && (ext[3] == 'g' || ext[3] == 'G'));
+}
+
+static int sanitize_name(const char *in, char *out, size_t outsz) {
+    if (!in || !*in || outsz < 2) return 0;
+    size_t j = 0;
+    for (const char *p = in; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '/' || ch == '\\') return 0;   /* no path traversal */
+        if (j + 1 >= outsz) return 0;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-') out[j++] = (char)ch;
+        else out[j++] = '_';
+    }
+    out[j] = 0;
+    if (j == 0 || out[0] == '.' || strcmp(out, "..") == 0) return 0;
+    return 1;
+}
+
+static void url_decode(const char *in, char *out, size_t outsz) {
+    size_t j = 0;
+    for (size_t i = 0; in[i] && j + 1 < outsz; i++) {
+        if (in[i] == '%' && in[i+1] && in[i+2]) {
+            unsigned int v = 0;
+            char hc[3] = { in[i+1], in[i+2], 0 };
+            if (sscanf(hc, "%2x", &v) == 1) { out[j++] = (char)(v & 0xff); i += 2; continue; }
+        }
+        out[j++] = (in[i] == '+') ? ' ' : in[i];
+    }
+    out[j] = 0;
+}
+
+static int query_param(const char *target, const char *key, char *out, size_t outsz) {
+    const char *q = strchr(target, '?');
+    if (!q) return 0;
+    q++;
+    size_t klen = strlen(key);
+    while (*q) {
+        const char *amp = strchr(q, '&');
+        size_t plen = amp ? (size_t)(amp - q) : strlen(q);
+        const char *eq = q;
+        size_t name_len = 0;
+        while (name_len < plen && q[name_len] != '=') name_len++;
+        if (name_len == klen && strncmp(q, key, name_len) == 0) {
+            char raw[512];
+            const char *val = q + name_len;
+            if (*val == '=') val++;
+            size_t vlen = (size_t)((q + plen) - val);
+            if (vlen >= sizeof(raw)) vlen = sizeof(raw) - 1;
+            memcpy(raw, val, vlen);
+            raw[vlen] = 0;
+            url_decode(raw, out, outsz);
+            return 1;
+        }
+        if (!amp) break;
+        q = amp + 1;
+    }
+    return 0;
+}
+
+static int send_all(int cs, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(cs, data + off, len - off, 0);
+        if (n <= 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static void http_simple(int cs, const char *status, const char *ctype, const char *body) {
+    char head[256];
+    size_t blen = body ? strlen(body) : 0;
+    snprintf(head, sizeof(head),
+        "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        status, ctype, blen);
+    send_all(cs, head, strlen(head));
+    if (blen) send_all(cs, body, blen);
+}
+
+static int find_header_end(const char *buf, size_t n) {
+    if (n < 4) return -1;
+    for (size_t i = 0; i + 4 <= n; i++) if (memcmp(buf + i, "\r\n\r\n", 4) == 0) return (int)i;
+    return -1;
+}
+
+static int header_value(const char *req, size_t body_off, const char *key, char *out, size_t outsz) {
+    size_t klen = strlen(key);
+    size_t i = 0;
+    while (i < body_off) {
+        const char *line = req + i;
+        const char *eol = line;
+        while (eol < req + body_off && *eol != '\r') eol++;
+        size_t llen = (size_t)(eol - line);
+        if (llen == 0) break;
+        const char *colon = memchr(line, ':', llen);
+        if (colon) {
+            size_t name_len = (size_t)(colon - line);
+            int same = name_len == klen;
+            for (size_t k = 0; same && k < klen; k++) {
+                char a = line[k], b = key[k];
+                if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+                if (a != b) same = 0;
+            }
+            if (same) {
+                const char *v = colon + 1;
+                while (v < eol && (*v == ' ' || *v == '\t')) v++;
+                size_t vlen = (size_t)(eol - v);
+                if (vlen >= outsz) vlen = outsz - 1;
+                memcpy(out, v, vlen); out[vlen] = 0; return 1;
+            }
+        }
+        if (eol >= req + body_off) break;
+        /* skip CRLF */
+        i = (size_t)(eol - req);
+        if (i + 1 < body_off && req[i] == '\r' && req[i + 1] == '\n') i += 2;
+        else i += 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int cs;
+    const unsigned char *buf;
+    size_t pos;
+    size_t len;
+} reader_t;
+
+static int read_exact(reader_t *r, unsigned char *dst, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        size_t avail = (r->pos < r->len) ? r->len - r->pos : 0;
+        if (avail) {
+            size_t take = avail < n - off ? avail : n - off;
+            memcpy(dst + off, r->buf + r->pos, take);
+            r->pos += take; off += take; continue;
+        }
+        ssize_t got = recv(r->cs, dst + off, n - off, 0);
+        if (got <= 0) return -1;
+        off += (size_t)got;
+    }
+    return 0;
+}
+
+static int read_line(reader_t *r, char *line, size_t linesz) {
+    size_t j = 0;
+    for (;;) {
+        unsigned char ch;
+        if (read_exact(r, &ch, 1) != 0) return -1;
+        if (j + 1 < linesz) line[j++] = (char)ch;
+        if (ch == '\n') break;
+    }
+    line[j] = 0;
+    return 0;
+}
+
+static int upload_write_all(FILE *f, const unsigned char *data, size_t n) {
+    return fwrite(data, 1, n, f) == n ? 0 : -1;
+}
+
+static void handle_upload_bytes(int cs, const char *target, const unsigned char *buf, size_t buf_len);
+
+static void handle_client(int cs) {
+    #define REQ_MAX 32768
+    char *req = malloc(REQ_MAX + 1);
+    if (!req) { http_simple(cs, "500 Internal Server Error", "text/plain", "Out of memory\n"); return; }
+    memset(req, 0, REQ_MAX + 1);
+    size_t req_len = 0;
+    int he = -1;
+    while (req_len < REQ_MAX) {
+        ssize_t n = recv(cs, req + req_len, REQ_MAX - req_len, 0);
+        if (n <= 0) break;
+        req_len += (size_t)n;
+        he = find_header_end(req, req_len);
+        if (he >= 0) break;
+    }
+    if (he < 0) {
+        http_simple(cs, "400 Bad Request", "text/plain", "Malformed request\n");
+        free(req);
+        return;
+    }
+
+    char method[8], target[1024];
+    if (sscanf(req, "%7s %1023s", method, target) != 2) {
+        http_simple(cs, "400 Bad Request", "text/plain", "Malformed request line\n");
+        free(req);
+        return;
+    }
+
+    /* Fix the reader length so it does not rely on NUL bytes inside the body. */
+    size_t body_off = (size_t)he + 4;
+    /* Temporarily shrink req as a C string for parsing headers; reader_t uses buf+len from caller. */
+    if (strcmp(method, "GET") == 0) {
+        if (strcmp(target, "/") == 0 || strcmp(target, "/index.html") == 0) {
+            size_t len = strlen(UPLOAD_PAGE);
+            char head[256];
+            snprintf(head, sizeof(head), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", len);
+            send_all(cs, head, strlen(head));
+            send_all(cs, UPLOAD_PAGE, len);
+        } else if (strcmp(target, "/favicon.ico") == 0) {
+            http_simple(cs, "204 No Content", "text/plain", "");
+        } else {
+            http_simple(cs, "404 Not Found", "text/plain", "Not found\n");
+        }
+        free(req);
+        return;
+    }
+
+    if (strcmp(method, "PUT") == 0 || strcmp(method, "POST") == 0) {
+        size_t saved = req_len;
+        char *bin = malloc(saved + 1);
+        if (!bin) { http_simple(cs, "500 Internal Server Error", "text/plain", "Out of memory\n"); free(req); return; }
+        memcpy(bin, req, saved); bin[saved] = 0;
+        free(req);
+        /* Use the original byte length; the body can contain NULs. */
+        handle_upload_bytes(cs, target, (const unsigned char *)bin, saved);
+        free(bin);
+        return;
+    }
+
+    (void)body_off;
+    http_simple(cs, "405 Method Not Allowed", "text/plain", "Use GET / or PUT /upload?filename=...\n");
+    free(req);
+}
+
+/* Byte-aware upload handler (the HTTP body can contain NULs). */
+static void handle_upload_bytes(int cs, const char *target, const unsigned char *buf, size_t buf_len) {
+    int he = find_header_end((const char *)buf, buf_len);
+    size_t body_off = (size_t)he + 4;
+
+    char raw_name[512];
+    char filename[256];
+    if (!query_param(target, "filename", raw_name, sizeof(raw_name)) || !sanitize_name(raw_name, filename, sizeof(filename)) || !is_valid_upload_name(filename)) {
+        http_simple(cs, "400 Bad Request", "text/plain", "Bad or unsupported file name. Use .pkg or .pkg.N files.\n");
+        return;
+    }
+
+    char dest_path[512];
+    if (is_part(filename)) snprintf(dest_path, sizeof(dest_path), "%s%s", VAULT_DIR, filename);
+    else snprintf(dest_path, sizeof(dest_path), "%s", FINAL_PKG);
+
+    char tmp_path[600];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.upload", dest_path);
+
+    char length_str[64];
+    int has_length = header_value((const char *)buf, body_off, "Content-Length", length_str, sizeof(length_str));
+    unsigned long long content_length = has_length ? strtoull(length_str, NULL, 10) : 0;
+
+    reader_t r;
+    r.cs = cs;
+    r.buf = buf;
+    r.pos = body_off;
+    r.len = buf_len;
+
+    char te[64];
+    int chunked = header_value((const char *)buf, body_off, "Transfer-Encoding", te, sizeof(te)) && strstr(te, "chunked") != NULL;
+
+    FILE *out = fopen(tmp_path, "wb");
+    if (!out) {
+        http_simple(cs, "500 Internal Server Error", "text/plain", "Cannot create upload file.\n");
+        return;
+    }
+
+    prog_cur = 0;
+    prog_total = chunked ? 0 : (long long)content_length;
+    int ok = 1;
+
+    if (chunked) {
+        for (;;) {
+            char line[96];
+            if (read_line(&r, line, sizeof(line)) != 0) { ok = 0; break; }
+            unsigned long long sz = strtoull(line, NULL, 16);
+            if (sz == 0) {
+                for (;;) {
+                    char tline[256];
+                    if (read_line(&r, tline, sizeof(tline)) != 0) break;
+                    if (tline[0] == '\r' || tline[0] == '\n' || tline[0] == 0) break;
+                }
+                break;
+            }
+            unsigned long long left = sz;
+            while (left > 0) {
+                size_t want = left > sizeof(io_buf) ? sizeof(io_buf) : (size_t)left;
+                if (read_exact(&r, (unsigned char *)io_buf, want) != 0) { ok = 0; break; }
+                if (upload_write_all(out, (unsigned char *)io_buf, want) != 0) { ok = 0; break; }
+                left -= want;
+                prog_cur += (long long)want;
+                if ((prog_cur & ((16LL << 20) - 1)) == 0) ui_redraw();
+            }
+            if (!ok) break;
+            unsigned char crlf[2];
+            if (read_exact(&r, crlf, 2) != 0) { ok = 0; break; }
+        }
+    } else if (has_length) {
+        unsigned long long left = content_length;
+        while (left > 0) {
+            size_t want = left > sizeof(io_buf) ? sizeof(io_buf) : (size_t)left;
+            if (read_exact(&r, (unsigned char *)io_buf, want) != 0) { ok = 0; break; }
+            if (upload_write_all(out, (unsigned char *)io_buf, want) != 0) { ok = 0; break; }
+            left -= want;
+            prog_cur += (long long)want;
+            if ((prog_cur & ((16LL << 20) - 1)) == 0) ui_redraw();
+        }
+    } else {
+        ok = 0;
+    }
+
+    if (fclose(out) != 0) ok = 0;
+    prog_total = 0;
+
+    if (!ok) {
+        remove(tmp_path);
+        http_simple(cs, "500 Internal Server Error", "text/plain", "Upload failed. Free space? Connection dropped?\n");
+        set_status("Upload failed for %s.", filename);
+        return;
+    }
+
+    if (rename(tmp_path, dest_path) != 0) {
+        remove(tmp_path);
+        http_simple(cs, "500 Internal Server Error", "text/plain", "Could not save uploaded file.\n");
+        set_status("Could not save %s.", filename);
+        return;
+    }
+
+    if (is_part(filename)) set_status("Received part %s from PC.", filename);
+    else set_status("Received FULL_GAME.pkg from PC. Install it with Package Installer.");
+    refresh_state();
+    http_simple(cs, "200 OK", "text/plain", is_part(filename) ? filename : "FULL_GAME.pkg");
+}
+
+
+static void transfer_stop(void) {
+    if (transfer_sock >= 0) close(transfer_sock);
+    transfer_sock = -1;
+    transfer_on = 0;
+}
+
+static void transfer_start(void) {
+    if (transfer_on) {
+        transfer_stop();
+        set_status("Web transfer stopped.");
+        return;
+    }
+    transfer_detect_ip();
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) { set_status("Web transfer: socket failed."); return; }
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(TRANSFER_PORT);
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 4) != 0) {
+        int err = errno;
+        close(s);
+        set_status("Web transfer: cannot bind port %d (%d).", TRANSFER_PORT, err);
+        return;
+    }
+    transfer_sock = s;
+    transfer_on = 1;
+    if (strcmp(transfer_ip, "unknown") == 0)
+        set_status("Web transfer ON. Open http://<this-PS4-IP>:%d on your PC.", TRANSFER_PORT);
+    else
+        set_status("Web transfer ON: http://%s:%d", transfer_ip, TRANSFER_PORT);
+}
+
+static void transfer_poll(void) {
+    if (!transfer_on) return;
+    fd_set rd;
+    FD_ZERO(&rd);
+    FD_SET(transfer_sock, &rd);
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    if (select(transfer_sock + 1, &rd, NULL, NULL, &tv) <= 0) return;
+    int client = accept(transfer_sock, NULL, NULL);
+    if (client < 0) return;
+    handle_client(client);
+    close(client);
 }
 
 /* ------------------------------------------------------------------ */
@@ -868,6 +1320,7 @@ int main(void) {
     menu[menu_n] = "Join parts into FULL_GAME.pkg";   menu_action[menu_n++] = A_JOIN;
     menu[menu_n] = "Delete FULL_GAME.pkg";            menu_action[menu_n++] = A_DELETE;
     menu[menu_n] = "Browse for USB folder (MANUAL)";  menu_action[menu_n++] = A_BROWSE;
+    menu[menu_n] = "Web transfer (start/stop)";       menu_action[menu_n++] = A_TRANSFER;
 #ifdef ENABLE_APPINST
     menu[menu_n] = "Install game";                    menu_action[menu_n++] = A_INSTALL;
 #endif
@@ -882,6 +1335,7 @@ int main(void) {
     int running = 1;
     for (int tick = 0; running; tick++) {
         int dirty = 0;
+        transfer_poll();
         OrbisPadData data;
         memset(&data, 0, sizeof(data));
         if (pad >= 0 && scePadReadState(pad, &data) == 0) {
@@ -928,6 +1382,9 @@ int main(void) {
                             browsing = 1;
                             browse_load("/");
                             break;
+                        case A_TRANSFER:
+                            transfer_start();
+                            break;
 #ifdef ENABLE_APPINST
                         case A_INSTALL: do_install(); break;
 #endif
@@ -949,6 +1406,8 @@ int main(void) {
         if (dirty) ui_redraw();
         sceKernelUsleep(50000);
     }
+    transfer_stop();
+    if (netctl_get_info) { /* NetCtl may be absent; nothing else to stop */ }
     log_line("=== PKG Vault exit ===");
     return 0;
 }

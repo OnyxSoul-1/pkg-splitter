@@ -11,7 +11,7 @@ This project has **two tools that work together**:
 | Tool | Where it runs | What it does |
 |------|---------------|--------------|
 | **PKG Splitter** (web) | In your browser, on your PC | Cuts a big PKG into smaller parts. It only cuts. It does **not** join anything. |
-| **PKG Vault** (PS4 app) | On your PS4, with the PS4 controller | Saves the parts from the USB to the PS4 drive, joins them **inside the PS4**, and makes the final PKG ready to install. |
+| **PKG Vault** (PS4 app) | On your PS4, with the PS4 controller | Saves the parts from the USB to the PS4 drive, joins them **inside the PS4**, and makes the final PKG ready to install. It can also receive the files over the network instead of a USB drive. |
 
 > Made by **OnyxSoul-1** · built with Claude and DeepSeek
 
@@ -25,7 +25,11 @@ This project has **two tools that work together**:
  big game.pkg  ──split──►  game.pkg.0   ──plug in──►  copy to PS4 drive
                            (then game.pkg.1, .2 ...)   (repeat for every part)
                                                               │
-                                                         press Join
+                         OR
+                         over your network (HTTP)             v
+                         http://PS4-IP:8080            copy/receive files
+                                                              │
+                                                         press Join (only for split parts)
                                                               ▼
                                                   /data/pkg_vault/FULL_GAME.pkg
                                                               │
@@ -37,7 +41,7 @@ This project has **two tools that work together**:
 ## What you need
 
 - A **jailbroken PS4** that can install homebrew PKG files and run homebrew apps (the app was made for a GoldHEN setup).
-- A **USB drive**. Use **exFAT**. FAT32 cannot hold files of 4 GiB or bigger.
+- A **USB drive**. Use **exFAT**. FAT32 cannot hold files of 4 GiB or bigger. USB is no longer the only way to move files: PKG Vault can also receive them over your network.
 - A PC or Chromebook with a browser.
 - **Free space on the PS4.** While joining, the PS4 holds all the parts **and** the final file, so you need about **2× the game size** free. The install itself needs more space after that.
 - The game PKG must be a game **you own**.
@@ -105,13 +109,33 @@ Open **PKG Vault**. You get a menu screen. Use the **PS4 controller**:
 | **Copy parts from USB** | Copies every part on the USB to the PS4 drive. A progress bar shows the copy. |
 | **Join parts into FULL_GAME.pkg** | Joins all saved parts (in number order) into one file. |
 | **Delete FULL_GAME.pkg** | Deletes the joined file to free space. |
+| **Browse for USB folder (MANUAL)** | Lets you point the app at a USB folder by hand. |
+| **Web transfer (start/stop)** | Starts a small upload server inside PKG Vault, so files can be copied over your network instead of USB. The screen shows the address to open on the PC. |
 | **Exit** | Closes the app. |
 
 The right side of the screen shows:
 
 - how many parts are **saved on the PS4** (and their names and sizes),
 - whether the **USB** is found and how many parts are waiting,
-- whether **FULL_GAME.pkg** exists.
+- whether **FULL_GAME.pkg** exists,
+- whether **Web transfer** is running, and the address to open on the PC.
+
+### Move files over the network instead of USB
+
+This is the fast and easy path. A USB stick is only limited by plug time; the network path is usually much faster and never has the "USB: not found" problem. FTP would not be faster either, because HTTP and FTP go through the same network and the same PS4 disk.
+
+1. Open **PKG Vault** and choose **Web transfer (start/stop)**, then press **X**.
+2. The screen shows **WEB TRANSFER ON** and an address like `http://192.168.1.50:8080`.
+3. On your PC, open that address. You will see a page with a file picker.
+4. Pick either:
+   - the whole game PKG (any size; it is saved to `/data/pkg_vault/FULL_GAME.pkg` and you can skip the Join step), or
+   - the split parts (`game.pkg.0`, `game.pkg.1`, ...), which are saved one at a time. Upload them all, then go back to the PS4 and choose **Join parts into FULL_GAME.pkg**.
+5. Keep PKG Vault open until the upload page shows **Saved**. You can follow the progress bar in the app.
+6. Press **X** on **Web transfer (start/stop)** again when you want to stop the server.
+
+Both split parts and full PKGs of any size are supported. A full PKG needs the PS4 to have space for it once, but it does **not** need the join step and it does not need a second copy; split parts still use the join step and need about **2× the game size** free while joining.
+
+Make sure the PC and the PS4 are on the same network. Use a wired Ethernet connection if you want the best speed. Wi-Fi works, but 2.4 GHz Wi-Fi is slow; 5 GHz or wired is better. If you see a black progress bar for a long time, check the drive/network instead of force-closing the app.
 
 ### Step by step
 
@@ -142,6 +166,7 @@ The right side of the screen shows:
 - **One USB can hold several parts.** One Copy press copies all of them.
 - **Do not mix two games.** The join uses every saved part.
 - **Parts are deleted only after a successful join.** If the join fails (for example, the disk is full), your parts are kept.
+- **Network upload is built in.** The PS4 app serves a simple upload page on port **8080**. It supports files of any size, either as split parts or as one full PKG. No FTP client is required.
 - **USB detection:** the app looks at `/mnt/usb0/` to `/mnt/usb7/`.
 - **The app does not install the game by itself.** It prepares `FULL_GAME.pkg`, and you install it with your Package Installer. (An experimental auto-install option exists in the code, but it is turned off.)
 - **Log file:** the app writes a small log to `/data/pkg_vault_log.txt` on the PS4. If something goes wrong (for example, a black screen), the first lines of this file help find the problem.
@@ -153,7 +178,9 @@ The right side of the screen shows:
 | Problem | What to try |
 |---------|-------------|
 | The PS4 says the PKG is invalid | You installed the **ZIP**. Unzip it and use `final.pkg` inside. |
-| "USB: not found" | Plug the USB in again, wait a few seconds, use exFAT. |
+| "USB: not found" | Plug the USB in again, wait a few seconds, use exFAT. Or use **Web transfer** instead. |
+| Web transfer page does not open | Make sure Web transfer is ON in PKG Vault, the PC and PS4 are on the same network, and nothing is using port 8080. Check the PS4 IP in Settings > Network > View Connection Status. |
+| Web transfer is slow | Use wired Ethernet or 5 GHz Wi-Fi. The speed limit is usually the network or the PS4 drive, not this app. The split-parts path still uses the Join step and can be slower overall than one full PKG. |
 | "No parts found on the USB" | Part names must contain `.pkg.` and end in a number, like `game.pkg.0`. Names ending in `.done` are ignored. |
 | "Copy FAILED" | The PS4 drive may be full, or the USB was removed. Free space and try again. |
 | "Join FAILED" | Not enough free space. Your parts are kept. Free space and join again. |
