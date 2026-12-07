@@ -91,9 +91,33 @@ jobs:
 
           /usr/lib/llvm-18/bin/ld.lld "$NAME.o" -o "$NAME.elf" \
             -m elf_x86_64 -pie --script "$TC/link.x" --eh-frame-hdr \
-            -L"$TC/lib" $LIBS "$TC/lib/crt1.o"
+            -L"$TC/lib" $LIBS "$TC/lib/crt1.o" > link.log 2>&1
+          lcode=$?
+          if [ "$lcode" -ne 0 ]; then
+            echo "ld.lld exited with $lcode"
+            echo "--- link diagnostics (first 80 lines)"
+            head -n 80 link.log || true
+            echo "--- annotated link diagnostics"
+            head -n 80 link.log | while IFS= read -r line; do
+              esc=$(printf '%s' "$line" | sed 's/%/%25/g')
+              [ -n "$esc" ] && echo "::error title=link::$esc"
+            done
+            exit "$lcode"
+          fi
           "$TC/bin/linux/create-fself" -in="$NAME.elf" -out="$NAME.oelf" \
-            --eboot eboot.bin --paid 0x3800000000000011
+            --eboot eboot.bin --paid 0x3800000000000011 > createfs.log 2>&1
+          fcode=$?
+          if [ "$fcode" -ne 0 ]; then
+            echo "create-fself exited with $fcode"
+            echo "--- create-fself diagnostics (first 80 lines)"
+            head -n 80 createfs.log || true
+            echo "--- annotated create-fself diagnostics"
+            head -n 80 createfs.log | while IFS= read -r line; do
+              esc=$(printf '%s' "$line" | sed 's/%/%25/g')
+              [ -n "$esc" ] && echo "::error title=create-fself::$esc"
+            done
+            exit "$fcode"
+          fi
           ls -l "$NAME.elf" eboot.bin
 
       - name: Provide libssl1.1 for PkgTool.Core
